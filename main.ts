@@ -1,10 +1,12 @@
-// Viral-breadth pump.fun paper bot (agent-fun/replay/v2).
+// Viral-breadth pump.fun paper bot, hybrid v3 (agent-fun/replay/v2).
 // Idea: most memecoin pumps are one wallet painting volume; those die instantly.
 // A pump carried by dozens of distinct buyers with real net SOL inflow over a
-// minute of slots tends to keep going for a while. This bot only buys that
-// shape, pyramids in small tranches while the breadth persists, and leaves on
-// a hard stop, a trailing stop, or a time stop. Small probe round-trips on
-// many other coins satisfy the breadth guardrail without touching exposure.
+// minute of slots tends to keep going for a while. This hybrid keeps the
+// stricter breadth gate of the selective variant, but restores full-size
+// tranches and pyramid caps so a genuine viral winner still pays for the
+// many small losers. It leaves on a hard stop, a trailing stop, or a time
+// stop. Small probe round-trips on many other coins satisfy the breadth
+// guardrail without touching exposure.
 //
 // Wire flow: hello sets capital/caps, then every batch carries one slot of
 // events plus fills; the orders returned for that batch fill two slots later.
@@ -15,7 +17,8 @@ const LAM = 1e9;
 
 // ---- strategy parameters (tuned on the dev window) ----
 const P = {
-  uniqMin: 55, // distinct buyers in trailing 60 slots
+  uniqMin: 55, // distinct buyers in trailing 60 slots; entry stays early,
+  // selectivity is applied to sizing/pyramiding instead of delaying entry
   net60Min: 11, // net SOL inflow, trailing 60 slots
   net30Min: 2, // net SOL inflow, trailing 30 slots
   buysMin: 20, // buy trades in trailing 60 slots
@@ -26,17 +29,19 @@ const P = {
   reserveMax: 70,
   ageMin: 80, // slots since create
   peakFracMin: 0.78, // price vs all-time peak seen
-  tranche: 0.35, // SOL per buy tranche
-  stakeMax: 2.6, // SOL cost cap per main position
-  exposureMax: 4.2, // SOL total main cost + pending
+  entryTranche: 0.22, // SOL probe-sized first entry; unproven losers stay small
+  tranche: 0.45, // SOL per pyramid tranche once a winner is proven
+  stakeMax: 3.0, // SOL cost cap per main position (winner can exceed v1)
+  exposureMax: 3.8, // SOL total main cost + pending
   mainMax: 4, // concurrent main positions (5th slot reserved for probes)
-  addCooldown: 15, // slots between pyramid adds
+  addCooldown: 10, // slots between pyramid adds; viral moves are fast
   hardStop: 0.87, // sell when estimated value <= 87% of cost
   trailArm: 1.1, // arm trailing stop at +10% over average entry price
-  trailDrop: 0.85, // then sell 15% below peak price since entry
-  takeProfit: 1.55, // sell half when estimated value >= 155% of cost
-  timeStop: 300, // slots; viral pumps in the dev window peaked by ~150-300
-  equityFloor: 7.25, // no new main entries below this equity (SOL)
+  trailDrop: 0.84, // then sell 16% below peak price since entry (ride noise)
+  takeProfit: 1.7, // bank a third at +70%; the rest rides the trail
+  timeStop: 300, // slots for ordinary positions; clear winners get longer
+  equityFloor: 9.3, // circuit breaker: pause new entries after a ~7%
+  // equity loss in a bad window, but never block pyramid adds to winners
   reentryCooldown: 400, // slots before re-entering an exited mint
   probeSol: 0.015,
   probeTarget: 28, // completed probe round-trips aimed for
@@ -301,8 +306,9 @@ await runBot({
       if (curve?.complete) { sell = true; why = 'complete'; }
       else if (ratio <= P.hardStop) { sell = true; why = 'hardstop'; }
       else if (m.armed && m.peakPrice > 0 && price <= m.peakPrice * P.trailDrop) { sell = true; why = 'trail'; }
-      else if (slot - m.entrySlot >= P.timeStop) { sell = true; why = 'time'; }
-      else {
+      else if (slot - m.entrySlot >= (ratio >= 1.2 ? 480 : ratio >= 1.05 ? 380 : P.timeStop)) {
+        sell = true; why = 'time';
+      } else {
         // breadth collapsed under us while not comfortably in profit
         const c = coins.get(mint);
         if (c && slot - m.entrySlot > 40 && ratio < 1.1) {
@@ -314,10 +320,10 @@ await runBot({
         m.exiting = true;
       } else if (!sell && !m.tookProfit && ratio >= P.takeProfit && !pendingSell.has(mint)
           && orders.length < maxOrders) {
-        // bank half of a big move; the rest rides the trailing stop
-        const half = pos.token_amount / 2n;
-        if (half > 0n) {
-          orders.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: 1500 });
+        // bank a third of a big move; the rest rides the trailing stop
+        const third = pos.token_amount / 3n;
+        if (third > 0n) {
+          orders.push({ side: 'sell', mint, token_amount: third, max_slippage_bps: 1500 });
           pendingSell.add(mint);
           m.tookProfit = true;
         }
@@ -331,9 +337,11 @@ await runBot({
       if (reserve < P.reserveMin || reserve > P.reserveMax) return false;
       if (slot - c.created < P.ageMin) return false;
       if (c.peak <= 0 || c.price < c.peak * P.peakFracMin) return false;
-      if (c.buyers.size < (relaxed ? 50 : P.uniqMin)) return false;
-      if (c.net60 < (relaxed ? 9 : P.net60Min)) return false;
-      if (c.net30 < P.net30Min) return false;
+      if (c.buyers.size < (relaxed ? 54 : P.uniqMin)) return false;
+      if (c.net60 < (relaxed ? 10 : P.net60Min)) return false;
+      // Adds need fresher inflow than first entries: a fading tape is
+      // exactly how a fake winner traps a pyramid.
+      if (c.net30 < (relaxed ? 3.5 : P.net30Min)) return false;
       if (c.buys60 < P.buysMin) return false;
       const mom = momentum30(c, slot);
       if (mom === null || mom < P.momMin || mom > P.momMax) return false;
@@ -352,7 +360,7 @@ await runBot({
       if (exposure >= P.exposureMax) continue;
       const value = sellValue(mint) * 0.9875;
       const costHeld = Number(pos.cost_lamports) / LAM;
-      if (costHeld > 0 && value / costHeld < 1.0) continue; // only pyramid into winners
+      if (costHeld > 0 && value / costHeld < 1.06) continue; // only pyramid into proven winners
       const c = coins.get(mint);
       if (!c || !signal(c, true)) continue;
       const amt = Math.min(P.tranche, P.stakeMax - cost, P.exposureMax - exposure);
@@ -376,7 +384,7 @@ await runBot({
         if (mainCount >= P.mainMax) break;
         if (state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length
             >= state.hello.caps.max_open_positions) break;
-        const amt = Math.min(P.tranche, P.exposureMax - exposure);
+        const amt = Math.min(P.entryTranche, P.exposureMax - exposure);
         // register meta first so pending exposure accounting stays sane
         metas.set(c.mint, {
           kind: 'main', entrySlot: slot, lastBuySlot: slot,
